@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "webfinder-ai"
+version = "0.1.0"
+description = "WebFinderAI: a local AI model on your GPU that can search and read the web"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "torch>=2.4",
+    "transformers>=4.51",
+    "accelerate>=1.0",
+    "bitsandbytes>=0.45",
+    "huggingface_hub>=0.30",
+    "httpx>=0.27",
+    "ddgs>=9.0",
+    "trafilatura>=1.12",
+    "rich>=13.7",
+    "prompt_toolkit>=3.0.43",
+    "jinja2>=3.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+# the fast engine: install the CUDA wheel, see README (PyPI only has a source build)
+fast = ["llama-cpp-python>=0.3.4"]
+
+[project.scripts]
+webfinderai = "webfinder.__main__:cli"
+
+[tool.setuptools]
+packages = ["webfinder"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.format]
+exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S"]
+ignore = ["S101"]
