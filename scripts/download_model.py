@@ -1,7 +1,8 @@
 """Download a model for WebFinderAI into models/.
 
     python scripts/download_model.py                        # default: Qwen2.5-3B-Instruct GGUF Q4_K_M (~2.1 GB, fast)
-    python scripts/download_model.py --model qwen3-4b-bnb   # Qwen3-4B-Instruct 4-bit for the transformers engine
+    python scripts/download_model.py --model qwen3-4b-bnb   # --smart on Windows: Qwen3-4B 4-bit (transformers)
+    python scripts/download_model.py --model qwen3-4b-gguf  # --smart on a Mac: Qwen3-4B GGUF (~2.5 GB)
     python scripts/download_model.py --ipv4                 # if your IPv6 connection to huggingface.co is flaky
 
 Each file is downloaded directly from Hugging Face with resume (a stalled or broken download
@@ -28,10 +29,15 @@ MODELS = {
         ["qwen2.5-3b-instruct-q4_k_m.gguf", "LICENSE", "README.md"],
         "qwen2.5-3b-instruct-gguf",
     ),
-    "qwen3-4b-bnb": (
+    "qwen3-4b-bnb": (  # --smart on Windows / NVIDIA (transformers + bitsandbytes)
         "unsloth/Qwen3-4B-Instruct-2507-bnb-4bit",
         ["*.json", "*.safetensors", "*.txt", "LICENSE*", "README.md"],
         "qwen3-4b-instruct-4bit",
+    ),
+    "qwen3-4b-gguf": (  # --smart on a Mac (llama.cpp + Metal)
+        "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+        ["Qwen3-4B-Instruct-2507-Q4_K_M.gguf", "README.md"],
+        "qwen3-4b-instruct-gguf",
     ),
 }
 HUB = "https://huggingface.co"

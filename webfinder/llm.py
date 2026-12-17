@@ -3,8 +3,9 @@
 Two engines, picked by what is in the model folder:
 
 * GGUFLLM (default, fast): llama.cpp through llama-cpp-python with a GGUF file
-  (Qwen2.5-3B-Instruct, Q4_K_M). Reuses the cached prompt between agent steps.
-* LocalLLM (fallback): PyTorch + transformers + bitsandbytes 4-bit (Qwen3-4B-Instruct).
+  (Qwen2.5-3B-Instruct, Q4_K_M). Reuses the cached prompt between agent steps. Runs on NVIDIA GPUs
+  (CUDA) and on Apple Silicon Macs (Metal); on a Mac it also runs the smart Qwen3-4B GGUF.
+* LocalLLM (smart, Windows/NVIDIA): PyTorch + transformers + bitsandbytes 4-bit (Qwen3-4B-Instruct).
 
 Loading the model in our own process, not in a separate server, is what makes nvidia-smi show
 the app's name, WebFinderAI.exe, as the GPU process.
@@ -15,9 +16,12 @@ with <tool_call>{"name": ..., "arguments": {...}}</tool_call> blocks, parsed her
 
 from __future__ import annotations
 
+import inspect
 import json
+import platform
 import queue
 import re
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -28,6 +32,7 @@ from typing import Protocol
 MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 GGUF_MODEL_DIR = MODELS_DIR / "qwen2.5-3b-instruct-gguf"
 BNB_MODEL_DIR = MODELS_DIR / "qwen3-4b-instruct-4bit"
+QWEN3_GGUF_DIR = MODELS_DIR / "qwen3-4b-instruct-gguf"  # --smart on a Mac (llama.cpp + Metal)
 # the fast GGUF model once its download is complete (a finished .gguf file), else the transformers one
 DEFAULT_MODEL_DIR = GGUF_MODEL_DIR if any(GGUF_MODEL_DIR.glob("*.gguf")) else BNB_MODEL_DIR
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*(?:</tool_call>|$)", re.S)
@@ -347,12 +352,12 @@ def render_chat_template(template: str, messages: list[dict], tools: list[dict] 
 
 
 class GGUFLLM:
-    """A GGUF model on the CUDA GPU through llama.cpp: much faster than bitsandbytes 4-bit."""
+    """A GGUF model on the GPU through llama.cpp: CUDA on NVIDIA, Metal on Apple Silicon Macs."""
 
     def __init__(
         self,
         model_dir: str | Path = GGUF_MODEL_DIR,
-        device: str = "cuda",
+        device: str = "auto",
         max_new_tokens: int = 1024,
         context: int = 12_288,
         temperature: float = 0.4,  # lower = follows instructions (like citing) more reliably
@@ -361,21 +366,26 @@ class GGUFLLM:
         files = [path] if path.suffix == ".gguf" else sorted(path.glob("*.gguf"))
         if not files:
             raise FileNotFoundError(f"no .gguf model in {path}. Download it: python scripts/download_model.py")
+        device = resolve_device(device)
         _add_cuda_dll_dir()
         import llama_cpp
 
         _quiet_llama_logs(llama_cpp)
-        if device == "cuda" and not llama_cpp.llama_supports_gpu_offload():
-            raise RuntimeError("this llama-cpp-python build has no GPU support; install the CUDA wheel")
+        on_gpu = device in ("cuda", "metal")
+        if on_gpu and not llama_cpp.llama_supports_gpu_offload():
+            wheel = "the Metal wheel (see README, macOS)" if device == "metal" else "the CUDA wheel (see README)"
+            raise RuntimeError(f"this llama-cpp-python build has no GPU support; install {wheel}")
+        settings = {
+            "model_path": str(files[0]),
+            "n_gpu_layers": -1 if on_gpu else 0,  # every layer on the GPU
+            "n_ctx": context,
+            "n_batch": 512,
+            "verbose": False,
+        }
+        if "flash_attn" in inspect.signature(llama_cpp.Llama.__init__).parameters:  # renamed in newer versions
+            settings["flash_attn"] = on_gpu
         started = time.perf_counter()
-        self.llama = llama_cpp.Llama(
-            model_path=str(files[0]),
-            n_gpu_layers=-1 if device == "cuda" else 0,  # every layer on the GPU
-            n_ctx=context,
-            n_batch=512,
-            flash_attn=device == "cuda",
-            verbose=False,
-        )
+        self.llama = llama_cpp.Llama(**settings)
         self.load_seconds = time.perf_counter() - started
         # The template embedded in this GGUF shows the call format as {{"name": ...}}, which the
         # model then copies; show it with single braces, as in the original Qwen template.
@@ -416,6 +426,8 @@ class GGUFLLM:
 
     @property
     def device_name(self) -> str:
+        if self.device_type == "metal":
+            return f"{apple_chip_name()} GPU (Metal)"
         if self.device_type != "cuda":
             return "CPU"
         try:
@@ -426,7 +438,7 @@ class GGUFLLM:
             return "CUDA GPU"
 
     def memory_mib(self) -> tuple[float, float]:
-        return 0.0, 0.0  # llama.cpp manages its own GPU memory; the console reads Windows' counters
+        return 0.0, 0.0  # llama.cpp manages its own GPU memory; the console reads OS counters
 
     def chat(
         self, messages: list[dict], tools: list[dict] | None = None, on_text: Callable[[str], None] | None = None
@@ -465,4 +477,56 @@ def load_llm(model_dir: str | Path = DEFAULT_MODEL_DIR, **kwargs) -> LLM:
     path = Path(model_dir)
     if path.suffix == ".gguf" or any(path.glob("*.gguf")):
         return GGUFLLM(path, **kwargs)
-    return LocalLLM(path, **kwargs)
+    if sys.platform == "darwin":
+        raise RuntimeError(
+            f"{path.name} needs the transformers + bitsandbytes engine, which requires an NVIDIA GPU. "
+            "On a Mac use the GGUF models: python scripts/download_model.py --model qwen3-4b-gguf"
+        )
+    return LocalLLM(path, **{**kwargs, "device": resolve_device(kwargs.get("device", "auto"))})
+
+
+# ------------------------------------------------------------------ devices and model choice
+
+
+def is_apple_silicon() -> bool:
+    return sys.platform == "darwin" and platform.machine() == "arm64"
+
+
+def resolve_device(name: str = "auto") -> str:
+    """'auto' -> 'metal' on Apple Silicon Macs, 'cuda' when an NVIDIA GPU is usable, else 'cpu'."""
+    if name not in ("auto", "cuda", "metal", "cpu"):
+        raise ValueError(f"device must be auto, cuda, metal or cpu, not {name!r}")
+    if name != "auto":
+        if name == "metal" and not is_apple_silicon():
+            raise RuntimeError("Metal needs a Mac with Apple Silicon (M1/M2/M3/M4)")
+        return name
+    if is_apple_silicon():
+        return "metal"
+    if sys.platform == "darwin":
+        return "cpu"  # Intel Macs: no CUDA, and llama.cpp's Metal support targets Apple Silicon
+    return "cuda" if _nvidia_gpu_present() else "cpu"
+
+
+def _nvidia_gpu_present() -> bool:
+    import shutil
+
+    return shutil.which("nvidia-smi") is not None
+
+
+def apple_chip_name() -> str:
+    """'Apple M3' on an M3 Mac (from sysctl), or a generic name."""
+    import subprocess
+
+    try:
+        out = subprocess.run(  # noqa: S603 - fixed command
+            ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=5
+        ).stdout.strip()
+        return out or "Apple Silicon"
+    except (OSError, subprocess.SubprocessError):
+        return "Apple Silicon"
+
+
+def smart_model_dir() -> Path:
+    """The --smart model: Qwen3-4B as GGUF on a Mac (llama.cpp + Metal), 4-bit transformers elsewhere."""
+    # (Windows keeps the transformers version: its prebuilt llama.cpp CUDA wheel predates Qwen3.)
+    return QWEN3_GGUF_DIR if sys.platform == "darwin" else BNB_MODEL_DIR

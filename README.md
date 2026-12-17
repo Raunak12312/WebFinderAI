@@ -3,11 +3,13 @@
 **A local AI model on your own GPU that can search and read the web.** Ask a question; the model
 decides when it needs the internet, calls tools (web search, read a page, Wikipedia, calculator,
 clock), reads the results and answers **with numbered sources**, usually in **2–10 seconds**.
-The model runs inside the app's own process on a 6 GB laptop GPU: no cloud AI and no API keys.
+The model runs inside the app's own process on a 6 GB laptop GPU (NVIDIA on Windows) or an
+Apple Silicon Mac: no cloud AI and no API keys.
 
 ![CI](https://github.com/Raunak12312/WebFinderAI/actions/workflows/ci.yml/badge.svg)
 ![Model](https://img.shields.io/badge/model-Qwen2.5--3B%20GGUF%20%7C%20Qwen3--4B-blue)
 ![GPU](https://img.shields.io/badge/GPU-NVIDIA%204%E2%80%936%20GB-76b900)
+![Mac](https://img.shields.io/badge/macOS-Apple%20Silicon%20(Metal)-black)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
 ```
@@ -26,7 +28,7 @@ The model runs inside the app's own process on a 6 GB laptop GPU: no cloud AI an
 
 [Architecture](#architecture) · [What happens when you ask](#what-happens-when-you-ask-a-question) ·
 [Tech stack](#tech-stack) · [Requirements](#requirements-minimum-gpu) · [Fast or smart](#two-models-fast-or-smart) ·
-[Quick start](#quick-start-windows) · [Commands](#console-commands) · [Safety](#safety) ·
+Quick start: [macOS](#quick-start-macos-apple-silicon) / [Windows](#quick-start-windows) · [Commands](#console-commands) · [Safety](#safety) ·
 [Design decisions](#design-decisions) · [Project layout](#project-layout) · [Limitations](#limitations)
 
 ## Architecture
@@ -46,8 +48,8 @@ The model runs inside the app's own process on a 6 GB laptop GPU: no cloud AI an
 │          │                          │                                         │
 │          ▼                          ▼                                         │
 │  ③ LLM ENGINE (llm.py)      ④ TOOLS (tools.py)                                │
-│     fast: llama.cpp ──GPU      web_search · fetch_page · wikipedia            │
-│     smart: transformers ─GPU   calculator · current_time · numbered sources   │
+│     llama.cpp: CUDA or Metal   web_search · fetch_page · wikipedia            │
+│     transformers: CUDA         calculator · current_time · numbered sources   │
 │                                     │                                         │
 │                                     ▼                                         │
 │                             ⑤ SAFE NETWORK (net.py)                           │
@@ -68,18 +70,22 @@ The model runs inside the app's own process on a 6 GB laptop GPU: no cloud AI an
 | ④ | **Tools** | `tools.py` | Functions the model can call, each described to it by a JSON schema. Every web result gets a number `[1]`, `[2]`… for citations. |
 | ⑤ | **Safe network** | `net.py` | Every URL is checked: http/https only, public addresses only (router, local network and localhost are blocked), every redirect re-checked, size and time limits. |
 
-Plus `process.py`, which makes the GPU process appear as **WebFinderAI.exe** in `nvidia-smi`.
+Plus `process.py`, which makes the process appear as **WebFinderAI.exe** in `nvidia-smi` on Windows
+and as **WebFinderAI** in Activity Monitor on a Mac.
 
 ### Two engines, one interface
 
 ```
-                 ┌── GGUFLLM   (fast)  llama.cpp · Qwen2.5-3B Q4_K_M · 55–90 tok/s
+                 ┌── GGUFLLM   llama.cpp · CUDA (Windows) or Metal (Mac)
+                 │             fast: Qwen2.5-3B Q4_K_M · smart on Mac: Qwen3-4B Q4_K_M
  load_llm() ────►│
-                 └── LocalLLM  (smart) transformers + bitsandbytes · Qwen3-4B 4-bit · ~8–14 tok/s
+                 └── LocalLLM  transformers + bitsandbytes · CUDA only
+                               smart on Windows: Qwen3-4B 4-bit NF4
 ```
 
 Both expose `chat(messages, tools, on_text) → Reply`, so the agent and the console do not care
-which one runs. The engine is picked from the model folder (`.gguf` → llama.cpp) or with `--smart`.
+which one runs. The engine is picked from the model folder (`.gguf` → llama.cpp), and the device
+automatically: **Metal** on Apple Silicon, **CUDA** with an NVIDIA GPU, otherwise CPU (`--device` overrides).
 
 ## What happens when you ask a question
 
@@ -111,20 +117,22 @@ Most questions take 2 model calls and 1 tool call: about 2–10 seconds on the f
 | Area | Technology | Used for |
 |---|---|---|
 | Language | **Python 3.11** | everything |
-| Fast inference | **llama.cpp** via **llama-cpp-python 0.3.4** (CUDA 12.4 build) | runs the GGUF model on the GPU, prompt-prefix caching |
-| Smart inference | **PyTorch 2.6** (CUDA 12.4) · **transformers 5** · **bitsandbytes** · accelerate | runs Qwen3-4B in 4-bit NF4 |
-| Models | **Qwen2.5-3B-Instruct** (GGUF Q4_K_M) · **Qwen3-4B-Instruct-2507** (4-bit) | the LLMs, with native tool calling |
+| Fast inference | **llama.cpp** via **llama-cpp-python** (0.3.4 CUDA 12.4 build on Windows, 0.3.19 Metal build on macOS) | runs the GGUF models on the GPU, prompt-prefix caching |
+| Smart inference (Windows) | **PyTorch 2.6** (CUDA 12.4) · **transformers 5** · **bitsandbytes** · accelerate | runs Qwen3-4B in 4-bit NF4 (on a Mac, Qwen3-4B runs as GGUF through llama.cpp) |
+| Models | **Qwen2.5-3B-Instruct** (GGUF Q4_K_M) · **Qwen3-4B-Instruct-2507** (4-bit NF4 on Windows, GGUF Q4_K_M on Mac) | the LLMs, with native tool calling |
 | Prompting | **Jinja2** (sandboxed) | renders each model's own chat template with the tool schemas |
 | Web search | **ddgs** | Google / Bing / Yahoo / DuckDuckGo results, no API key |
 | HTTP | **httpx** | page downloads with SSRF checks, redirects, size limits |
 | Page reading | **trafilatura** | extracts a page's main text, drops menus and scripts |
 | Model download | **Hugging Face Hub** API + httpx | resumable downloads, SHA-256 verified |
 | Console UI | **rich** · **prompt_toolkit** | colours, panels, tables, Markdown, live streaming, completion, history |
-| GPU monitoring | **nvidia-smi** · Windows GPU performance counters | per-process GPU memory in the `gpu` command |
-| Quality | **pytest** (53 tests) · **ruff** · **GitHub Actions** | fake model + fake internet tests, lint, CI |
+| GPU monitoring | **nvidia-smi** · Windows GPU performance counters · macOS `sysctl` / `system_profiler` | GPU and memory facts in the `gpu` command |
+| Quality | **pytest** (63 tests) · **ruff** · **GitHub Actions** (Linux + Apple Silicon macOS) | fake model + fake internet tests, lint, CI |
 | Packaging | **uv** · setuptools entry point | the `webfinderai` command |
 
 ## Requirements (minimum GPU)
+
+### Windows (NVIDIA)
 
 | | Minimum | Recommended (tested) |
 |---|---|---|
@@ -147,7 +155,23 @@ Most questions take 2 model calls and 1 tool call: about 2–10 seconds on the f
   per second (not tested).
 - No separate CUDA Toolkit install is needed: llama.cpp uses the CUDA runtime files that come with PyTorch.
 
+### macOS (Apple Silicon)
+
+| | Minimum | Recommended |
+|---|---|---|
+| Mac | Apple Silicon **M1** or newer (Intel Macs are not supported) | M2 / M3 / M4 |
+| Memory (shared by CPU and GPU) | **8 GB** (fast model) | **16 GB** (both models comfortably) |
+| macOS | 11 Big Sur or newer | latest |
+| Tools | [uv](https://docs.astral.sh/uv/) (`brew install uv`) | |
+| Disk | ~3 GB: Python environment under 1 GB (no PyTorch needed on a Mac) + fast model 2.1 GB | ~5.5 GB with the smart model (+2.5 GB) |
+
+On a Mac both models run through llama.cpp on the GPU with **Metal**, so `--smart` is fast too.
+The Mac version has not been run on a real Mac by the author yet: the code paths are covered by
+tests that run on GitHub's Apple Silicon runners, but speeds below are estimates.
+
 ## Two models: fast or smart
+
+Measured on Windows with an RTX 3060 Laptop GPU (6 GB):
 
 | | **Fast** (default) | **Smart** (`--smart`) |
 |---|---|---|
@@ -159,9 +183,31 @@ Most questions take 2 model calls and 1 tool call: about 2–10 seconds on the f
 | GPU memory (whole process) | ~2.7 GB | ~4.2 GB |
 | Reading pages | good; can misread tricky wording | more careful |
 
+On an Apple Silicon Mac both use llama.cpp + Metal; estimated for an M3 with 16 GB (not measured):
+fast ~30–45 tokens/s, smart (Qwen3-4B GGUF, 2.5 GB) ~25–35 tokens/s. A fanless MacBook Air may
+slow down a little during long sessions as it warms up.
+
 Example of the difference: asked for the latest stable Kubernetes version, both read the
 official page listing "1.38, 1.37, 1.36" and "the upcoming 1.39 release". The smart model
 answered 1.38 (correct); the fast model said 1.39.
+
+## Quick start (macOS, Apple Silicon)
+
+```bash
+brew install uv                      # once, if you don't have uv
+git clone https://github.com/Raunak12312/WebFinderAI.git
+cd WebFinderAI
+bash scripts/setup_mac.sh --smart    # environment + Metal llama.cpp + both models (~4.6 GB)
+```
+
+The script checks for an Apple Silicon Mac, installs the official prebuilt Metal build of
+llama-cpp-python (SHA-256 checked, no compiler needed), confirms Metal works, downloads the
+models and adds the `webfinderai` command to `~/.local/bin`. Then, in a new Terminal window:
+
+```bash
+webfinderai            # fast
+webfinderai --smart    # smart (Qwen3-4B, also on the GPU)
+```
 
 ## Quick start (Windows)
 
@@ -210,7 +256,7 @@ All commands are listed when the console starts.
 | `sources` | Every page used in this conversation |
 | `tools` | The tools the model can call |
 | `model` | Model, engine, context, load time |
-| `gpu` | GPU, process name (WebFinderAI.exe), PID, GPU memory of this process |
+| `gpu` | GPU, process name, PID, memory (Windows: GPU memory of this process; Mac: unified memory) |
 | `bench` | Generation speed in tokens/s |
 | `history` | Questions in this session with timings |
 | `clear`, `help` | Clear the screen, show the commands again |
@@ -256,9 +302,10 @@ The model chooses which URLs to open, so web access is locked down:
 | `webfinder/llm.py` | Both engines (llama.cpp and transformers), chat template, streaming, tool-call parsing |
 | `webfinder/tools.py` | web_search (+ top page), fetch_page, wikipedia, calculator, current_time, sources |
 | `webfinder/net.py` | Safe fetching: URL checks, private-address blocking, redirects, size limits |
-| `webfinder/process.py` | Runs the app as `WebFinderAI.exe` so `nvidia-smi` shows its name |
+| `webfinder/process.py` | Runs the app as `WebFinderAI.exe` (Windows) / `WebFinderAI` (macOS) so monitors show its name |
 | `scripts/download_model.py` | Resumable, SHA-256-checked model downloads |
-| `tests/` | 53 tests with a scripted fake model and a fake internet |
+| `scripts/setup_mac.sh` | One-command setup on an Apple Silicon Mac |
+| `tests/` | 63 tests with a scripted fake model and a fake internet (also run on macOS in CI) |
 
 ## Limitations
 
@@ -267,7 +314,8 @@ The model chooses which URLs to open, so web access is locked down:
 - Web search uses the `ddgs` library, which queries search engines' public pages; engines can
   rate-limit or change. Set `WEBFINDERAI_SEARCH_ENGINES=bing,google` to choose engines.
 - Pages that need JavaScript or a login cannot be read.
-- Windows only for now (the setup uses a Windows llama.cpp wheel and the `WebFinderAI.exe` process naming).
+- Supported: Windows with an NVIDIA GPU, and Apple Silicon Macs. Linux should work with a
+  llama.cpp CUDA build but is not packaged or tested.
 
 ## License
 

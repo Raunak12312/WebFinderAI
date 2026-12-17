@@ -21,3 +21,25 @@ jobs:
         run: ruff check .
       - name: Test
         run: pytest -q
+
+  macos:
+    runs-on: macos-14 # Apple Silicon (arm64)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Set up the environment like scripts/setup_mac.sh (without the model downloads)
+        run: |
+          bash -n scripts/setup_mac.sh
+          uv venv --python 3.11 .venv
+          METAL_WHEEL=$(grep -o 'https://github.com/abetlen/[^"]*arm64.whl#sha256=[0-9a-f]*' scripts/setup_mac.sh)
+          uv pip install --python .venv/bin/python "llama-cpp-python @ $METAL_WHEEL"
+          uv pip install --python .venv/bin/python -e ".[dev]"
+      - name: llama.cpp Metal build loads
+        run: .venv/bin/python -c "import llama_cpp; print('llama.cpp', llama_cpp.__version__, '| GPU offload:', llama_cpp.llama_supports_gpu_offload())"
+      - name: Test
+        run: .venv/bin/python -m pytest -q
+      - name: The webfinderai command runs as a process named WebFinderAI
+        run: |
+          .venv/bin/webfinderai --help
+          test -L .venv/webfinderai-bin/WebFinderAI
+          .venv/webfinderai-bin/WebFinderAI -c "import sys, webfinder; assert sys.prefix.endswith('.venv'), sys.prefix; print(sys.executable)"

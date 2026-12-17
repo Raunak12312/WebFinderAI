@@ -10,10 +10,12 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
-    "torch>=2.4",
-    "transformers>=4.51",
-    "accelerate>=1.0",
-    "bitsandbytes>=0.45",
+    # transformers engine (--smart on Windows/NVIDIA); also provides the CUDA runtime that the
+    # llama.cpp CUDA build uses. Not needed on a Mac, where both models run through llama.cpp.
+    "torch>=2.4; sys_platform != 'darwin'",
+    "transformers>=4.51; sys_platform != 'darwin'",
+    "accelerate>=1.0; sys_platform != 'darwin'",
+    "bitsandbytes>=0.45; sys_platform != 'darwin'",
     "huggingface_hub>=0.30",
     "httpx>=0.27",
     "ddgs>=9.0",
@@ -25,7 +27,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
-# the fast engine: install the CUDA wheel, see README (PyPI only has a source build)
+# the llama.cpp engine: install the prebuilt CUDA (Windows) or Metal (Mac) wheel, see README
 fast = ["llama-cpp-python>=0.3.4"]
 
 [project.scripts]

@@ -11,6 +11,7 @@ shows the process as WebFinderAI.exe. Tool calls appear live while the model wor
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -182,6 +183,38 @@ def windows_process_gpu_mib(pid: int) -> float | None:
         return float(out) / 2**20 if out else None
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
+
+
+def mac_memory_info(pid: int, run=subprocess.run) -> dict[str, str]:
+    """GPU and memory facts on an Apple Silicon Mac. CPU and GPU share one pool of memory there,
+    so the model's weights count towards this process's memory."""
+    info: dict[str, str] = {}
+
+    def sysctl(key: str) -> str:
+        try:
+            return run(["/usr/sbin/sysctl", "-n", key], capture_output=True, text=True, timeout=5).stdout.strip()  # noqa: S603
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    total = sysctl("hw.memsize")
+    if total.isdigit():
+        info["Unified memory"] = f"{int(total) / 2**30:.0f} GB shared by CPU and GPU"
+    try:
+        rss_kib = run(["/bin/ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout  # noqa: S603
+        if rss_kib.strip().isdigit():
+            info["This process"] = f"[bold green3]{int(rss_kib) / 1024:,.0f} MiB[/] (model + app, unified memory)"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        profile = run(
+            ["/usr/sbin/system_profiler", "SPDisplaysDataType", "-json"], capture_output=True, text=True, timeout=15
+        ).stdout  # noqa: S603, S607
+        gpus = json.loads(profile or "{}").get("SPDisplaysDataType") or []
+        if gpus and gpus[0].get("sppci_cores"):
+            info["GPU cores"] = str(gpus[0]["sppci_cores"])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return info
 
 
 # ------------------------------------------------------------------ live view of one question
@@ -421,6 +454,17 @@ class App:
         table.add_row("Device", getattr(self.llm, "device_name", "?"))
         table.add_row("Process", f"{Path(sys.executable).name} (PID {os.getpid()})")
         table.add_row("Engine", getattr(self.llm, "quantization", "?"))
+        if sys.platform == "darwin":
+            with self.console.status("[cyan]Reading memory counters…"):
+                info = mac_memory_info(os.getpid())
+            for label, value in info.items():
+                table.add_row(label, value)
+            self.console.print(table)
+            self.console.print(
+                "  Activity Monitor shows this process as "
+                f"[bold]{Path(sys.executable).name}[/]; its GPU tab (Window ▸ GPU History) shows the load.\n"
+            )
+            return
         if getattr(self.llm, "device_name", "CPU") not in ("CPU", "Fake GPU"):
             allocated, reserved = self.llm.memory_mib() if hasattr(self.llm, "memory_mib") else (0.0, 0.0)
             if reserved:
@@ -632,7 +676,7 @@ def read_lines(app: App):
 def build_agent(args: argparse.Namespace, console: Console) -> Agent:
     from webfinder.llm import load_llm
 
-    with console.status(f"[cyan]Loading the AI model onto the {'GPU' if args.device == 'cuda' else 'CPU'}…"):
+    with console.status(f"[cyan]Loading the AI model onto the {'CPU' if args.device == 'cpu' else 'GPU'}…"):
         llm = load_llm(args.model_dir, device=args.device, max_new_tokens=args.max_new_tokens, context=args.context)
     transport = None
     if args.ipv4:
@@ -644,7 +688,7 @@ def build_agent(args: argparse.Namespace, console: Console) -> Agent:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from webfinder.llm import BNB_MODEL_DIR, DEFAULT_MODEL_DIR
+    from webfinder.llm import DEFAULT_MODEL_DIR, smart_model_dir
 
     parser = argparse.ArgumentParser(
         prog="webfinderai", description=f"{APP_NAME}: a local AI model that can use the web"
@@ -653,10 +697,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--smart",
         action="store_true",
-        help="use Qwen3-4B (transformers): reads pages more carefully, but ~8 tok/s instead of ~60-90",
+        help="use Qwen3-4B, which reads pages more carefully (Windows: transformers, ~8-14 tok/s; "
+        "Mac: llama.cpp + Metal)",
     )
     parser.add_argument("--model-dir", default=os.environ.get("WEBFINDERAI_MODEL_DIR"), help="a model folder to use")
-    parser.add_argument("--device", default="cuda", choices=["cuda", "cpu"], help="cuda (default)")
+    parser.add_argument(
+        "--device",
+        default="auto",
+        choices=["auto", "cuda", "metal", "cpu"],
+        help="auto (default): Metal on Apple Silicon Macs, CUDA on NVIDIA GPUs, else CPU",
+    )
     parser.add_argument("--max-steps", type=int, default=6, help="model calls per question (default 6)")
     parser.add_argument("--max-new-tokens", type=int, default=1024)
     parser.add_argument("--context", type=int, default=12_288, help="token limit per conversation")
@@ -677,7 +727,7 @@ def main(argv: list[str] | None = None) -> int:
     started = time.perf_counter()
     try:
         if not args.model_dir:
-            args.model_dir = str(BNB_MODEL_DIR if args.smart else DEFAULT_MODEL_DIR)
+            args.model_dir = str(smart_model_dir() if args.smart else DEFAULT_MODEL_DIR)
         agent = build_agent(args, console)
     except (RuntimeError, OSError, FileNotFoundError) as exc:
         console.print(f"[bold red]error:[/] {escape(str(exc))}")
